@@ -12,6 +12,7 @@ BOROS — Complete Technical Specification
 2. [Core Objective](#2-core-objective)
 3. [Folder Structure](#3-folder-structure)
 4. [The Kernel](#4-the-kernel)
+   4b. [Adapters — Provider-Agnostic LLM Interface](#4b-adapters--provider-agnostic-llm-interface)
 5. [Manifest Schema](#5-manifest-schema)
 6. [Config Schema](#6-config-schema)
 7. [World Model Schema](#7-world-model-schema)
@@ -30,7 +31,7 @@ BOROS — Complete Technical Specification
 20. [Director CLI Reference](#20-director-cli-reference)
 21. [Session vs Memory Lifecycle](#21-session-vs-memory-lifecycle)
 22. [Runtime Model](#22-runtime-model)
-23. [The 12 Scoring Categories](#23-the-12-scoring-categories)
+23. [The 10 Scoring Categories](#23-the-10-scoring-categories)
 24. [Access Control](#24-access-control)
 25. [Build Order](#25-build-order)
 26. [Seed Skill Index](#26-seed-skill-index)
@@ -46,11 +47,11 @@ Boros is a self-improving AI system. It starts as a minimal working version and 
 
 ## 2. Core Objective
 
-Boros looks at its scores across 12 categories, identifies what it is worst at, edits one of its own instruction files to fix the problem, tests whether the edit helped, and keeps or reverts. It does this on a loop, every cycle. Cycle after cycle, the scores go up. The ceiling is whatever the underlying language model is capable of — that ceiling state is called **Prime Boros**.
+Boros looks at its scores across 10 categories, identifies what it is worst at, edits one of its own instruction files to fix the problem, tests whether the edit helped, and keeps or reverts. It does this on a loop, every cycle. Cycle after cycle, the scores go up. The ceiling is whatever the underlying language model is capable of — that ceiling state is called **Prime Boros**.
 
 Once Prime Boros is reached, the system can be forked into specialized versions by adding domain-specific scoring pressure (Boros-SWE, Boros-Legal, Boros-Finance, Boros-Ops). All of that comes from changing what is being scored — not from rewriting the system.
 
-The Director's only real control surface is the **World Model** — the 12 categories and their scoring criteria. Change those, and Boros changes what it optimizes toward.
+The Director's only real control surface is the **World Model** — the 10 categories and their scoring criteria. Change those, and Boros changes what it optimizes toward.
 
 ---
 
@@ -66,9 +67,13 @@ boros/
 ├── world_model.json
 │
 ├── adapters/
-│   ├── __init__.py
-│   ├── anthropic_adapter.py
-│   └── openai_adapter.py
+│   ├── __init__.py          ← factory: load_adapter(provider, config) → BaseAdapter
+│   ├── base_adapter.py      ← abstract interface all providers must implement
+│   └── providers/
+│       ├── anthropic.py     ← Anthropic API
+│       ├── openai.py        ← OpenAI API
+│       ├── ollama.py        ← Ollama (local models)
+│       └── openai_compat.py ← any OpenAI-compatible endpoint (Together, Groq, Mistral, etc.)
 │
 ├── skills/
 │   ├── director-interface/
@@ -187,15 +192,15 @@ skill-name/
 
 ### Kernel attributes
 
-| Attribute | Type | Purpose |
-|-----------|------|---------|
-| `kernel.registry` | dict | function_name → callable |
-| `kernel.primary_llm` | Anthropic adapter | Claude — primary substrate |
-| `kernel.meta_eval_llm` | OpenAI adapter | GPT-4o — meta-evaluation |
-| `kernel.clock` | callable | Returns UTC timestamp |
-| `kernel.manifest` | dict | Loaded manifest |
-| `kernel.config` | dict | Loaded config |
-| `kernel.boros_root` | Path | Path to `boros/` folder |
+| Attribute              | Type                 | Purpose                                      |
+| ---------------------- | -------------------- | -------------------------------------------- |
+| `kernel.registry`      | dict                 | function_name → callable                     |
+| `kernel.primary_llm`   | BaseAdapter instance | Primary substrate — provider set in manifest |
+| `kernel.meta_eval_llm` | BaseAdapter instance | Meta-evaluation — provider set in manifest   |
+| `kernel.clock`         | callable             | Returns UTC timestamp                        |
+| `kernel.manifest`      | dict                 | Loaded manifest                              |
+| `kernel.config`        | dict                 | Loaded config                                |
+| `kernel.boros_root`    | Path                 | Path to `boros/` folder                      |
 
 ### Eval Generator subprocess
 
@@ -223,6 +228,66 @@ When the LLM returns a tool-use block, the kernel looks up the function name in 
 
 ---
 
+## 4b. Adapters — Provider-Agnostic LLM Interface
+
+All LLM calls go through the adapter layer. The kernel never calls an LLM API directly. Any role (primary substrate, meta-evaluation, eval generator) can use any provider.
+
+### BaseAdapter interface
+
+Every adapter must implement this interface:
+
+```python
+class BaseAdapter:
+    def complete(self, messages: list, tools: list = None, system: str = None) -> dict:
+        """Send messages, return structured response with content blocks."""
+        raise NotImplementedError
+
+    def stream(self, messages: list, tools: list = None, system: str = None):
+        """Optional streaming. Raise NotImplementedError to disable."""
+        raise NotImplementedError
+
+    @property
+    def supports_tools(self) -> bool:
+        """Return False for providers that don't support function calling."""
+        return True
+```
+
+`complete()` always returns a normalized dict:
+
+```json
+{
+  "content": [
+    {"type": "text", "text": "..."},
+    {"type": "tool_use", "name": "function_name", "id": "...", "input": {...}}
+  ],
+  "stop_reason": "tool_use | end_turn | max_tokens",
+  "usage": {"input_tokens": 0, "output_tokens": 0}
+}
+```
+
+### Factory
+
+`adapters/__init__.py` exports `load_adapter(role_config: dict) → BaseAdapter`. It reads the `provider` key from the manifest role config and loads the corresponding class from `adapters/providers/{provider}.py`. Unknown providers raise a clear error at boot, not at runtime.
+
+### Built-in providers
+
+| Provider key    | File                         | Notes                                                                                                                                                  |
+| --------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `anthropic`     | `providers/anthropic.py`     | Anthropic API. Requires `ANTHROPIC_API_KEY`.                                                                                                           |
+| `openai`        | `providers/openai.py`        | OpenAI API. Requires `OPENAI_API_KEY`.                                                                                                                 |
+| `ollama`        | `providers/ollama.py`        | Local Ollama server. No API key. `base_url` defaults to `http://localhost:11434`. Tool support depends on model.                                       |
+| `openai_compat` | `providers/openai_compat.py` | Any OpenAI-compatible endpoint (Together, Groq, Mistral, Anyscale, etc.). Requires `base_url` and `api_key_env` (name of the env var holding the key). |
+
+### Adding a new provider
+
+Drop a file at `adapters/providers/{name}.py` that subclasses `BaseAdapter`. Set `"provider": "{name}"` in the manifest. The factory loads it automatically — no kernel changes required.
+
+### Provider constraints
+
+If `supports_tools` returns `False` (e.g., a model that doesn't support function calling), the kernel falls back to XML-tag parsing for tool dispatch. This fallback is implemented in the kernel's dispatch loop, not in the adapter.
+
+---
+
 ## 5. Manifest Schema
 
 **File:** `boros/manifest.json`
@@ -246,6 +311,25 @@ Editable by Boros (changes go through Meta-Evaluation review).
     "eval_generator": {
       "provider": "openai",
       "model": "gpt-4o"
+    }
+  },
+  "_llm_provider_examples": {
+    "_note": "This field is documentation only — delete before use. Any role (primary, meta_eval, eval_generator) accepts any provider below.",
+    "anthropic": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-20250514"
+    },
+    "openai": { "provider": "openai", "model": "gpt-4o" },
+    "ollama": {
+      "provider": "ollama",
+      "model": "llama3",
+      "base_url": "http://localhost:11434"
+    },
+    "openai_compat": {
+      "provider": "openai_compat",
+      "model": "mistral-7b",
+      "base_url": "https://api.together.xyz/v1",
+      "api_key_env": "TOGETHER_API_KEY"
     }
   },
   "boot_sequence": [
@@ -467,12 +551,12 @@ Editable by Boros (changes go through Meta-Evaluation review).
 
 **Model configuration:** Ships with `claude-haiku-4-5-20251001` as the default primary substrate for bootstrap cycles (1–30). Director upgrades by editing `manifest.json` → `llm.primary.model`. Recommended progression:
 
-| Phase | Cycles | Model |
-|-------|--------|-------|
-| Bootstrap | 1–30 | `claude-haiku-4-5-20251001` |
-| Signal | 30–60 | `claude-sonnet-4-6` |
-| Acceleration | 60–100 | `claude-sonnet-4-6` |
-| Prime | 100+ | `claude-opus-4-6` |
+| Phase        | Cycles | Model                       |
+| ------------ | ------ | --------------------------- |
+| Bootstrap    | 1–30   | `claude-haiku-4-5-20251001` |
+| Signal       | 30–60  | `claude-sonnet-4-6`         |
+| Acceleration | 60–100 | `claude-sonnet-4-6`         |
+| Prime        | 100+   | `claude-opus-4-6`           |
 
 ---
 
@@ -507,11 +591,17 @@ Director-only. Boros cannot read or modify this file.
 **File:** `boros/.env`
 
 ```
+# Required for default config (Anthropic primary + OpenAI meta-eval)
 ANTHROPIC_API_KEY=
 OPENAI_API_KEY=
+
+# Add keys for any additional providers used in manifest.json
+# TOGETHER_API_KEY=
+# GROQ_API_KEY=
+# MISTRAL_API_KEY=
 ```
 
-Read at boot via `dotenv`. Both keys are mandatory. Anthropic key drives the primary substrate; OpenAI key drives Meta-Evaluation and Eval Generator. API keys are from `console.anthropic.com` — separate from any Claude subscription.
+Read at boot via `dotenv`. The kernel loads only the keys required by the providers named in `manifest.json`. If a provider is configured but its key is missing, the kernel halts at boot with a clear error. Ollama and other local providers require no API key.
 
 ---
 
@@ -539,7 +629,7 @@ Each category entry:
 }
 ```
 
-Ships pre-filled with all 12 categories and rubrics. The Eval Generator needs rubrics to score on cycle 1 — empty rubrics cause EVAL to fail immediately.
+Ships pre-filled with all 10 categories and rubrics. The Eval Generator needs rubrics to score on cycle 1 — empty rubrics cause EVAL to fail immediately.
 
 **Changing a category definition resets its high-water mark.**
 
@@ -601,6 +691,7 @@ Called at boot during skill loading. Must return without error if the skill is o
 This skill is NOT LLM-facing. No SKILL.md is needed. It is pure terminal infrastructure.
 
 **Responsibilities:**
+
 - Spawn the kernel in a background thread
 - Stream `logs/cycles.log` to terminal in real time
 - Accept and parse Director commands
@@ -617,9 +708,9 @@ This skill is NOT LLM-facing. No SKILL.md is needed. It is pure terminal infrast
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `mode_get` | `() → {status, mode}` | Returns current mode from manifest |
+| Function   | Signature                   | Description                               |
+| ---------- | --------------------------- | ----------------------------------------- |
+| `mode_get` | `() → {status, mode}`       | Returns current mode from manifest        |
 | `mode_set` | `({mode}) → {status, mode}` | Validates and writes new mode to manifest |
 
 **health_check:** `mode_get`
@@ -635,12 +726,12 @@ This skill is NOT LLM-facing. No SKILL.md is needed. It is pure terminal infrast
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `time_now` | `() → {status, timestamp}` | Current UTC timestamp via kernel clock |
-| `time_elapsed_since` | `({timestamp}) → {status, elapsed_seconds, elapsed_human}` | Duration since a given ISO timestamp |
-| `time_cycle_started` | `() → {status, started_at}` | When the current cycle began |
-| `time_estimate_remaining` | `({budget_minutes}) → {status, remaining_seconds, pct_used}` | Estimated time left in cycle |
+| Function                  | Signature                                                    | Description                            |
+| ------------------------- | ------------------------------------------------------------ | -------------------------------------- |
+| `time_now`                | `() → {status, timestamp}`                                   | Current UTC timestamp via kernel clock |
+| `time_elapsed_since`      | `({timestamp}) → {status, elapsed_seconds, elapsed_human}`   | Duration since a given ISO timestamp   |
+| `time_cycle_started`      | `() → {status, started_at}`                                  | When the current cycle began           |
+| `time_estimate_remaining` | `({budget_minutes}) → {status, remaining_seconds, pct_used}` | Estimated time left in cycle           |
 
 **health_check:** `time_now`
 **State files:** `state/cycle_times.jsonl` — append-only log of cycle durations
@@ -655,10 +746,10 @@ This skill is NOT LLM-facing. No SKILL.md is needed. It is pure terminal infrast
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `identity_read` | `() → {status, identity}` | Returns current identity object |
-| `identity_update` | `({field, value}) → {status}` | Updates a specific field |
+| Function          | Signature                     | Description                     |
+| ----------------- | ----------------------------- | ------------------------------- |
+| `identity_read`   | `() → {status, identity}`     | Returns current identity object |
+| `identity_update` | `({field, value}) → {status}` | Updates a specific field        |
 
 **health_check:** `identity_read`
 **State files:** `state/identity.json`
@@ -688,30 +779,31 @@ Seed content:
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `memory_read` | `({query?, limit?}) → {status, ...stores}` | Returns memory corpus. Query accepted but ignored at seed. Interface stable for future retrieval evolution. |
-| `memory_write` | `({type, content}) → {status, record_id}` | Writes a new record. Types: `evolution_record`, `session`, `experience`, `fact`, `task_record` |
-| `memory_update` | `({record_id, fields}) → {status, updated}` | Partial update by ID. Used by Eval Bridge to backfill `post_scores` |
-| `memory_stats` | `() → {status, ...counts}` | Lightweight counts per store. Serves as health_check |
+| Function        | Signature                                   | Description                                                                                                 |
+| --------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `memory_read`   | `({query?, limit?}) → {status, ...stores}`  | Returns memory corpus. Query accepted but ignored at seed. Interface stable for future retrieval evolution. |
+| `memory_write`  | `({type, content}) → {status, record_id}`   | Writes a new record. Types: `evolution_record`, `session`, `experience`, `fact`, `task_record`              |
+| `memory_update` | `({record_id, fields}) → {status, updated}` | Partial update by ID. Used by Eval Bridge to backfill `post_scores`                                         |
+| `memory_stats`  | `() → {status, ...counts}`                  | Lightweight counts per store. Serves as health_check                                                        |
 
 **health_check:** `memory_stats`
 
 **Memory stores** — all under `boros/memory/`, NOT under `boros/skills/memory/state/`:
 
-| Store | Location | Contents |
-|-------|----------|----------|
-| Evolution records | `memory/evolution_records/` | One JSON file per proposed change |
-| Sessions | `memory/sessions/` | One JSON file per completed cycle |
-| Experiences | `memory/experiences/` | Structured lessons learned |
-| Facts | `memory/facts/` | Things Boros discovers about itself |
-| Task records | `memory/task_records/` | Completed work tasks |
-| Score history | `memory/score_history.jsonl` | Every eval result, append-only |
+| Store             | Location                     | Contents                            |
+| ----------------- | ---------------------------- | ----------------------------------- |
+| Evolution records | `memory/evolution_records/`  | One JSON file per proposed change   |
+| Sessions          | `memory/sessions/`           | One JSON file per completed cycle   |
+| Experiences       | `memory/experiences/`        | Structured lessons learned          |
+| Facts             | `memory/facts/`              | Things Boros discovers about itself |
+| Task records      | `memory/task_records/`       | Completed work tasks                |
+| Score history     | `memory/score_history.jsonl` | Every eval result, append-only      |
 
 **Record ID format:** `{prefix}-{cycle:04d}-{n:03d}`
 Prefixes: `rec` (evolution_record), `ses` (session), `exp` (experience), `fct` (fact), `tsk` (task_record)
 
 **Drop order when token cap hit** (enforced by Context Orchestration, not Memory):
+
 1. Sessions (oldest first)
 2. Facts (oldest first)
 3. Never drop: evolution_records, experiences, score_history
@@ -728,12 +820,12 @@ Prefixes: `rec` (evolution_record), `ses` (session), `exp` (experience), `fct` (
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `router_get_tools` | `({stage}) → {status, tools}` | Returns Anthropic-format tool definitions for the given stage |
-| `router_get_budget` | `() → {status, tool_tokens, remaining_tokens}` | Token cost of current tool definitions |
-| `router_register_demand` | `({skill_name}) → {status}` | Loads a demand skill into the active registry |
-| `router_unregister_demand` | `({skill_name}) → {status}` | Removes a demand skill from the active registry |
+| Function                   | Signature                                      | Description                                                   |
+| -------------------------- | ---------------------------------------------- | ------------------------------------------------------------- |
+| `router_get_tools`         | `({stage}) → {status, tools}`                  | Returns Anthropic-format tool definitions for the given stage |
+| `router_get_budget`        | `() → {status, tool_tokens, remaining_tokens}` | Token cost of current tool definitions                        |
+| `router_register_demand`   | `({skill_name}) → {status}`                    | Loads a demand skill into the active registry                 |
+| `router_unregister_demand` | `({skill_name}) → {status}`                    | Removes a demand skill from the active registry               |
 
 **health_check:** `router_get_tools` with `stage="REFLECT"`
 **State files:** `state/routing_rules.json` — Boros-evolvable overrides. Seed: empty `{}`
@@ -749,10 +841,10 @@ Prefixes: `rec` (evolution_record), `ses` (session), `exp` (experience), `fct` (
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `context_load` | `({focus?}) → {status, loaded, manifest, content}` | Fires at cycle start. Builds context window. Returns metadata AND the actual serialized memory text. |
-| `context_get_manifest` | `() → {status, manifest}` | Returns the ~200-token summary of what is and isn't loaded |
+| Function               | Signature                                          | Description                                                                                          |
+| ---------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `context_load`         | `({focus?}) → {status, loaded, manifest, content}` | Fires at cycle start. Builds context window. Returns metadata AND the actual serialized memory text. |
+| `context_get_manifest` | `() → {status, manifest}`                          | Returns the ~200-token summary of what is and isn't loaded                                           |
 
 **`context_load` return schema:**
 
@@ -777,29 +869,30 @@ The `content` field is the actual serialized text of all loaded records, formatt
 
 Evolution mode:
 
-| Category | Soft Cap % |
-|----------|-----------|
-| Identity | 5% |
-| Temporal | 2% |
-| Scores | 10% |
-| Evolution records | 50% |
-| Experiences | 15% |
-| Task context | 15% |
-| Overflow buffer | 3% |
+| Category          | Soft Cap % |
+| ----------------- | ---------- |
+| Identity          | 5%         |
+| Temporal          | 2%         |
+| Scores            | 10%        |
+| Evolution records | 50%        |
+| Experiences       | 15%        |
+| Task context      | 15%        |
+| Overflow buffer   | 3%         |
 
 Work mode:
 
-| Category | Soft Cap % |
-|----------|-----------|
-| Identity | 3% |
-| Temporal | 2% |
-| Scores | 3% |
-| Evolution records | 10% |
-| Experiences | 10% |
-| Task context | 65% |
-| Overflow buffer | 7% |
+| Category          | Soft Cap % |
+| ----------------- | ---------- |
+| Identity          | 3%         |
+| Temporal          | 2%         |
+| Scores            | 3%         |
+| Evolution records | 10%        |
+| Experiences       | 10%        |
+| Task context      | 65%        |
+| Overflow buffer   | 7%         |
 
 **Budget rules:**
+
 - Percentages are soft caps per category, not fill targets
 - Unused allocation pools into the overflow buffer
 - Overflow is available to any category that needs more
@@ -817,7 +910,12 @@ Work mode:
   "loaded": {
     "identity": { "tokens": 200, "items": 1 },
     "scores": { "tokens": 400, "items": 1, "source": "score_history.jsonl" },
-    "evolution_records": { "tokens": 4000, "items": 15, "newest": "rec-0041-001", "oldest": "rec-0028-001" },
+    "evolution_records": {
+      "tokens": 4000,
+      "items": 15,
+      "newest": "rec-0041-001",
+      "oldest": "rec-0028-001"
+    },
     "experiences": { "tokens": 1200, "items": 8 },
     "task_context": { "tokens": 0, "items": 0 }
   },
@@ -842,11 +940,11 @@ Work mode:
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `reflection_analyze` | `() → {status, analysis}` | Reads scores, evolution records, experiences. Returns weakest categories, patterns, repeated failures. |
+| Function                      | Signature                                       | Description                                                                                                                            |
+| ----------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `reflection_analyze`          | `() → {status, analysis}`                       | Reads scores, evolution records, experiences. Returns weakest categories, patterns, repeated failures.                                 |
 | `reflection_write_hypothesis` | `({hypothesis_data}) → {status, hypothesis_id}` | Writes structured plan to `session/hypothesis.json`. **Must be called before EVOLVE can start.** Loop Orchestrator enforces this gate. |
-| `reflection_read_hypothesis` | `() → {status, hypothesis}` | Loads the hypothesis from `session/hypothesis.json` |
+| `reflection_read_hypothesis`  | `() → {status, hypothesis}`                     | Loads the hypothesis from `session/hypothesis.json`                                                                                    |
 
 **Hypothesis schema:**
 
@@ -878,16 +976,16 @@ Work mode:
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `evolve_orient` | `() → {status, weakest_category, scores, recent_changes}` | Reads latest scores and recent evolution records |
-| `evolve_set_target` | `({category, delta?}) → {status}` | Declares which category this cycle targets |
-| `evolve_propose` | `({target_skill, change_description, rationale, proposed_skillmd, target_category, research_sources?}) → {status, proposal_id}` | Creates a proposal. Snapshots via Skill Forge, validates, runs tests. Does NOT apply — waits for Meta-Evaluation. |
-| `evolve_apply` | `({proposal_id, updated_skillmd?}) → {status}` | Applies an approved edit. `updated_skillmd` is optional — falls back to `proposal["skillmd_update"]` if omitted. Writes evolution record with `post_scores = null`. |
-| `evolve_rollback` | `({proposal_id, reason}) → {status}` | Reverts using `proposal["snapshot_id"]`. Writes failure experience to Memory. |
-| `evolve_create_skill` | `({spec}) → {status, skill_id}` | Creates a new demand skill |
-| `evolve_modify_loop` | `({change}) → {status}` | Modifies loop stage definitions. Cannot remove core stages REFLECT, EVOLVE, EVAL. |
-| `evolve_history` | `({limit?, skill?, category?, verdict?}) → {status, records}` | Returns past proposals with outcomes. Returns summaries, not full diffs. |
+| Function              | Signature                                                                                                                       | Description                                                                                                                                                         |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `evolve_orient`       | `() → {status, weakest_category, scores, recent_changes}`                                                                       | Reads latest scores and recent evolution records                                                                                                                    |
+| `evolve_set_target`   | `({category, delta?}) → {status}`                                                                                               | Declares which category this cycle targets                                                                                                                          |
+| `evolve_propose`      | `({target_skill, change_description, rationale, proposed_skillmd, target_category, research_sources?}) → {status, proposal_id}` | Creates a proposal. Snapshots via Skill Forge, validates, runs tests. Does NOT apply — waits for Meta-Evaluation.                                                   |
+| `evolve_apply`        | `({proposal_id, updated_skillmd?}) → {status}`                                                                                  | Applies an approved edit. `updated_skillmd` is optional — falls back to `proposal["skillmd_update"]` if omitted. Writes evolution record with `post_scores = null`. |
+| `evolve_rollback`     | `({proposal_id, reason}) → {status}`                                                                                            | Reverts using `proposal["snapshot_id"]`. Writes failure experience to Memory.                                                                                       |
+| `evolve_create_skill` | `({spec}) → {status, skill_id}`                                                                                                 | Creates a new demand skill                                                                                                                                          |
+| `evolve_modify_loop`  | `({change}) → {status}`                                                                                                         | Modifies loop stage definitions. Cannot remove core stages REFLECT, EVOLVE, EVAL.                                                                                   |
+| `evolve_history`      | `({limit?, skill?, category?, verdict?}) → {status, records}`                                                                   | Returns past proposals with outcomes. Returns summaries, not full diffs.                                                                                            |
 
 **`evolve_propose` parameter contract:**
 
@@ -932,7 +1030,12 @@ The LLM writes the full proposed SKILL.md content before calling `evolve_propose
     "dependencies_changed": { "added": [], "removed": [] }
   },
   "skillmd_update": "full new SKILL.md content",
-  "baseline_test_results": { "total": 0, "passed": 0, "failed": 0, "failures": [] },
+  "baseline_test_results": {
+    "total": 0,
+    "passed": 0,
+    "failed": 0,
+    "failures": []
+  },
   "pre_scores": { "reasoning_depth": 0.61 },
   "post_scores": null,
   "verdict": null,
@@ -962,30 +1065,30 @@ The LLM writes the full proposed SKILL.md content before calling `evolve_propose
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `review_proposal` | `({proposal_id}) → {status, verdict, weighted_score, rationale}` | Sends diff to GPT-4o. Returns verdict: `apply`, `apply_with_modifications`, or `reject`. |
-| `review_modify` | `({proposal_id, round_number, revised_skillmd}) → {status, verdict}` | Re-reviews after revision. Max 3 rounds then auto-reject. |
-| `review_criteria_update` | `({updates}) → {status}` | Modifies review criteria. This change itself goes through Meta-Evaluation review. |
-| `review_history` | `({limit?}) → {status, verdicts}` | Returns recent verdicts. Serves as health_check. |
+| Function                 | Signature                                                            | Description                                                                              |
+| ------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `review_proposal`        | `({proposal_id}) → {status, verdict, weighted_score, rationale}`     | Sends diff to GPT-4o. Returns verdict: `apply`, `apply_with_modifications`, or `reject`. |
+| `review_modify`          | `({proposal_id, round_number, revised_skillmd}) → {status, verdict}` | Re-reviews after revision. Max 3 rounds then auto-reject.                                |
+| `review_criteria_update` | `({updates}) → {status}`                                             | Modifies review criteria. This change itself goes through Meta-Evaluation review.        |
+| `review_history`         | `({limit?}) → {status, verdicts}`                                    | Returns recent verdicts. Serves as health_check.                                         |
 
 **Review posture (cycle-based):**
 
-| Cycles | Posture | Threshold |
-|--------|---------|-----------|
-| 1–10 | Permissive — allow experimentation, reject only clear hard failures | 0.55 |
-| 11–30 | Moderate — flag risky changes for modification | 0.63 |
-| 31+ | Strict — demand quality, coherence, clear rationale | 0.70 |
+| Cycles | Posture                                                             | Threshold |
+| ------ | ------------------------------------------------------------------- | --------- |
+| 1–10   | Permissive — allow experimentation, reject only clear hard failures | 0.55      |
+| 11–30  | Moderate — flag risky changes for modification                      | 0.63      |
+| 31+    | Strict — demand quality, coherence, clear rationale                 | 0.70      |
 
 **Review dimensions:**
 
-| Dimension | Weight | Hard Fail | Soft Fail |
-|-----------|--------|-----------|-----------|
-| Correctness | 0.30 | Baseline tests were already failing before this change | Logical inconsistency in the described change |
-| Regression risk | 0.25 | Existing test now fails | Latency increased >20% |
-| SKILL.md sync | 0.20 | Describes nonexistent functions | Partially updated |
-| Coherence | 0.15 | Creates circular dependency | Naming inconsistency |
-| Research attribution | 0.10 | Research used, no sources cited | Sources not specific |
+| Dimension            | Weight | Hard Fail                                              | Soft Fail                                     |
+| -------------------- | ------ | ------------------------------------------------------ | --------------------------------------------- |
+| Correctness          | 0.30   | Baseline tests were already failing before this change | Logical inconsistency in the described change |
+| Regression risk      | 0.25   | Existing test now fails                                | Latency increased >20%                        |
+| SKILL.md sync        | 0.20   | Describes nonexistent functions                        | Partially updated                             |
+| Coherence            | 0.15   | Creates circular dependency                            | Naming inconsistency                          |
+| Research attribution | 0.10   | Research used, no sources cited                        | Sources not specific                          |
 
 **Correctness note:** The correctness dimension evaluates the logical soundness of the proposed change — whether the described modification would plausibly produce the claimed behavior. Hard fail means baseline tests were already failing, meaning the skill was broken before the proposal. Passing baseline tests is necessary but not sufficient: GPT-4o must also judge that the change description is coherent and plausibly achieves its stated goal.
 
@@ -1026,12 +1129,12 @@ Never auto-approve on infrastructure failure. Rejection is the safe default.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `loop_start` | `({mode}) → {status}` | Called after boot. Builds system prompt. Starts first LLM conversation. |
-| `loop_advance_stage` | `({current_stage}) → {status, next_stage}` | Moves to next stage. Swaps tools via Skill Router. Hard gate: EVOLVE cannot start until `session/hypothesis.json` exists. |
-| `loop_end_cycle` | `() → {status, cycle}` | Ends cycle, increments counter, signals kernel to discard history, clears `session/`, polls `commands/pending.json`. |
-| `loop_get_state` | `() → {status, cycle, stage, mode, started_at}` | Returns current loop state. Authoritative source for cycle number. |
+| Function             | Signature                                       | Description                                                                                                               |
+| -------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `loop_start`         | `({mode}) → {status}`                           | Called after boot. Builds system prompt. Starts first LLM conversation.                                                   |
+| `loop_advance_stage` | `({current_stage}) → {status, next_stage}`      | Moves to next stage. Swaps tools via Skill Router. Hard gate: EVOLVE cannot start until `session/hypothesis.json` exists. |
+| `loop_end_cycle`     | `() → {status, cycle}`                          | Ends cycle, increments counter, signals kernel to discard history, clears `session/`, polls `commands/pending.json`.      |
+| `loop_get_state`     | `() → {status, cycle, stage, mode, started_at}` | Returns current loop state. Authoritative source for cycle number.                                                        |
 
 **System prompt assembly** (`loop_start` builds five blocks, joined by double newlines):
 
@@ -1085,14 +1188,14 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `forge_snapshot` | `({skill_name}) → {status, snapshot_id}` | Saves current skill state. Stored in `skills/{name}/snapshots/`. Returns UUID-based `snapshot_id`. |
-| `forge_validate` | `({skill_name}) → {status, errors}` | Checks SKILL.md exists, skill.json valid, functions importable |
-| `forge_test` | `({skill_name}) → {status, total, passed, failed, failures}` | Runs pytest on the skill's test suite |
-| `forge_apply_diff` | `({skill_name, diff}) → {status}` | Writes approved change to SKILL.md |
-| `forge_rollback` | `({skill_name, snapshot_id}) → {status}` | Restores from snapshot by ID |
-| `forge_create_skill` | `({spec}) → {status, skill_id}` | Creates full directory structure from spec |
+| Function             | Signature                                                    | Description                                                                                        |
+| -------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `forge_snapshot`     | `({skill_name}) → {status, snapshot_id}`                     | Saves current skill state. Stored in `skills/{name}/snapshots/`. Returns UUID-based `snapshot_id`. |
+| `forge_validate`     | `({skill_name}) → {status, errors}`                          | Checks SKILL.md exists, skill.json valid, functions importable                                     |
+| `forge_test`         | `({skill_name}) → {status, total, passed, failed, failures}` | Runs pytest on the skill's test suite                                                              |
+| `forge_apply_diff`   | `({skill_name, diff}) → {status}`                            | Writes approved change to SKILL.md                                                                 |
+| `forge_rollback`     | `({skill_name, snapshot_id}) → {status}`                     | Restores from snapshot by ID                                                                       |
+| `forge_create_skill` | `({spec}) → {status, skill_id}`                              | Creates full directory structure from spec                                                         |
 
 **Stage visibility:** EVOLVE only
 
@@ -1105,10 +1208,10 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `mission_read` | `() → {status, mission}` | Returns current mission object |
-| `mission_update` | `({goals}) → {status}` | Updates mission |
+| Function         | Signature                | Description                    |
+| ---------------- | ------------------------ | ------------------------------ |
+| `mission_read`   | `() → {status, mission}` | Returns current mission object |
+| `mission_update` | `({goals}) → {status}`   | Updates mission                |
 
 **State files:** `state/mission.json` — seed: `{"goals": [], "priorities": [], "constraints": []}`
 **Stage visibility:** REFLECT, EVOLVE
@@ -1122,11 +1225,11 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `reason_decompose` | `({problem}) → {status, sub_problems}` | Breaks problem into parts |
-| `reason_evaluate_options` | `({options, criteria}) → {status, rankings}` | Scores options against criteria |
-| `reason_check_logic` | `({argument}) → {status, gaps, contradictions}` | Finds logical issues |
+| Function                  | Signature                                       | Description                     |
+| ------------------------- | ----------------------------------------------- | ------------------------------- |
+| `reason_decompose`        | `({problem}) → {status, sub_problems}`          | Breaks problem into parts       |
+| `reason_evaluate_options` | `({options, criteria}) → {status, rankings}`    | Scores options against criteria |
+| `reason_check_logic`      | `({argument}) → {status, gaps, contradictions}` | Finds logical issues            |
 
 **Stage visibility:** REFLECT, EVOLVE, EVAL, PLAN, EXECUTE
 
@@ -1139,10 +1242,10 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `attention_prioritize` | `({items, context}) → {status, ranked}` | Ranks items by relevance |
-| `attention_flag` | `({item, reason}) → {status}` | Flags something as important |
+| Function               | Signature                               | Description                  |
+| ---------------------- | --------------------------------------- | ---------------------------- |
+| `attention_prioritize` | `({items, context}) → {status, ranked}` | Ranks items by relevance     |
+| `attention_flag`       | `({item, reason}) → {status}`           | Flags something as important |
 
 **Stage visibility:** REFLECT, EVOLVE
 
@@ -1155,12 +1258,12 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `tool_terminal` | `({command}) → {status, stdout, stderr, returncode}` | Shell command via subprocess with timeout |
-| `tool_http` | `({method, url, body?}) → {status, status_code, body}` | HTTP request |
-| `tool_file_read` | `({path}) → {status, content}` | Read file |
-| `tool_file_write` | `({path, content}) → {status}` | Write file |
+| Function          | Signature                                              | Description                               |
+| ----------------- | ------------------------------------------------------ | ----------------------------------------- |
+| `tool_terminal`   | `({command}) → {status, stdout, stderr, returncode}`   | Shell command via subprocess with timeout |
+| `tool_http`       | `({method, url, body?}) → {status, status_code, body}` | HTTP request                              |
+| `tool_file_read`  | `({path}) → {status, content}`                         | Read file                                 |
+| `tool_file_write` | `({path, content}) → {status}`                         | Write file                                |
 
 **Stage visibility:** EXECUTE only
 
@@ -1173,10 +1276,10 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `comm_format` | `({content, audience, style}) → {status, formatted}` | Adapts content for audience |
-| `comm_respond` | `({message}) → {status}` | Delivers a response |
+| Function       | Signature                                            | Description                 |
+| -------------- | ---------------------------------------------------- | --------------------------- |
+| `comm_format`  | `({content, audience, style}) → {status, formatted}` | Adapts content for audience |
+| `comm_respond` | `({message}) → {status}`                             | Delivers a response         |
 
 **Stage visibility:** DELIVER only
 
@@ -1189,11 +1292,11 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `research_search` | `({query}) → {status, results}` | Web search. Seed: stub returning empty. |
-| `research_evaluate` | `({source}) → {status, credibility, assessment}` | Source credibility evaluation |
-| `research_synthesize` | `({sources, question}) → {status, synthesis}` | Combines sources into an answer |
+| Function              | Signature                                        | Description                             |
+| --------------------- | ------------------------------------------------ | --------------------------------------- |
+| `research_search`     | `({query}) → {status, results}`                  | Web search. Seed: stub returning empty. |
+| `research_evaluate`   | `({source}) → {status, credibility, assessment}` | Source credibility evaluation           |
+| `research_synthesize` | `({sources, question}) → {status, synthesis}`    | Combines sources into an answer         |
 
 **Stage visibility:** REFLECT, EVOLVE, PLAN, EXECUTE
 
@@ -1206,13 +1309,13 @@ Stage directives are evolvable by Boros via Meta-Evolution.
 
 **Functions:**
 
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `eval_request` | `() → {status, request_id}` | Writes request file to `eval-generator/shared/requests/`. Polls `eval-generator/shared/results/` for result. Timeout: 10 minutes. |
-| `eval_read_scores` | `() → {status, scores, composite}` | Reads latest scores from result file. **Synchronously appends to `memory/score_history.jsonl` before returning.** |
-| `eval_backfill` | `({scores}) → {status, records_updated}` | Fills `post_scores` on all pending evolution records. Computes deltas. |
-| `eval_check_regression` | `({scores}) → {status, regressions, rollback_triggered}` | Any category below high-water minus 0.02 triggers automatic rollback via `evolve_rollback`. |
-| `eval_update_high_water` | `({scores}) → {status, updated}` | Updates high-water marks for new bests. Triggers system snapshot and git tag after update. |
+| Function                 | Signature                                                | Description                                                                                                                       |
+| ------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `eval_request`           | `() → {status, request_id}`                              | Writes request file to `eval-generator/shared/requests/`. Polls `eval-generator/shared/results/` for result. Timeout: 10 minutes. |
+| `eval_read_scores`       | `() → {status, scores, composite}`                       | Reads latest scores from result file. **Synchronously appends to `memory/score_history.jsonl` before returning.**                 |
+| `eval_backfill`          | `({scores}) → {status, records_updated}`                 | Fills `post_scores` on all pending evolution records. Computes deltas.                                                            |
+| `eval_check_regression`  | `({scores}) → {status, regressions, rollback_triggered}` | Any category below high-water minus 0.02 triggers automatic rollback via `evolve_rollback`.                                       |
+| `eval_update_high_water` | `({scores}) → {status, updated}`                         | Updates high-water marks for new bests. Triggers system snapshot and git tag after update.                                        |
 
 **`eval_read_scores` write contract:** Before returning, this function MUST synchronously append an entry to `memory/score_history.jsonl`. The entry schema:
 
@@ -1248,18 +1351,18 @@ Terminal UI starts. Kernel starts in a background thread.
 
 **Boot sequence (strict order):**
 
-| Order | Skill | What it does at boot |
-|-------|-------|---------------------|
-| 1 | Mode Controller | Reads mode from manifest |
-| 2 | Temporal Consciousness | Initializes clock, records boot start time |
-| 3 | Identity | Loads `identity.json` |
-| 4 | Memory | Validates all store directories, runs `memory_stats` as health_check |
-| 5 | Skill Router | Builds tool visibility map from manifest |
-| 6 | Context Orchestration | Ready to fire on first cycle |
-| 7 | Reflection | Analysis tools ready |
-| 8 | Meta-Evolution | Proposal tools ready |
-| 9 | Meta-Evaluation | Review tools ready, validates `criteria.json` exists |
-| 10 | Loop Orchestrator | Calls `loop_start()` — loop begins |
+| Order | Skill                  | What it does at boot                                                 |
+| ----- | ---------------------- | -------------------------------------------------------------------- |
+| 1     | Mode Controller        | Reads mode from manifest                                             |
+| 2     | Temporal Consciousness | Initializes clock, records boot start time                           |
+| 3     | Identity               | Loads `identity.json`                                                |
+| 4     | Memory                 | Validates all store directories, runs `memory_stats` as health_check |
+| 5     | Skill Router           | Builds tool visibility map from manifest                             |
+| 6     | Context Orchestration  | Ready to fire on first cycle                                         |
+| 7     | Reflection             | Analysis tools ready                                                 |
+| 8     | Meta-Evolution         | Proposal tools ready                                                 |
+| 9     | Meta-Evaluation        | Review tools ready, validates `criteria.json` exists                 |
+| 10    | Loop Orchestrator      | Calls `loop_start()` — loop begins                                   |
 
 Each skill runs `health_check()` on load. Any failure halts boot. Fix and restart. No partial boot.
 
@@ -1396,13 +1499,13 @@ Evolution records never decay. They are the system's institutional knowledge.
 
 ### Review dimensions
 
-| Dimension | Weight | What it evaluates |
-|-----------|--------|------------------|
-| Correctness | 0.30 | Logical soundness of the proposed change. Hard fail: baseline tests were already failing before this change. GPT-4o judges whether the change description would plausibly produce the claimed behavior. |
-| Regression risk | 0.25 | Risk that the change breaks existing correct behavior |
-| SKILL.md sync | 0.20 | Whether the SKILL.md accurately describes what the functions do |
-| Coherence | 0.15 | Internal logical consistency of the change |
-| Research attribution | 0.10 | Whether external sources are cited when used |
+| Dimension            | Weight | What it evaluates                                                                                                                                                                                       |
+| -------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Correctness          | 0.30   | Logical soundness of the proposed change. Hard fail: baseline tests were already failing before this change. GPT-4o judges whether the change description would plausibly produce the claimed behavior. |
+| Regression risk      | 0.25   | Risk that the change breaks existing correct behavior                                                                                                                                                   |
+| SKILL.md sync        | 0.20   | Whether the SKILL.md accurately describes what the functions do                                                                                                                                         |
+| Coherence            | 0.15   | Internal logical consistency of the change                                                                                                                                                              |
+| Research attribution | 0.10   | Whether external sources are cited when used                                                                                                                                                            |
 
 ### Verdict rules
 
@@ -1476,11 +1579,11 @@ eval-generator/shared/
 ### Difficulty scaling
 
 | Composite score | Difficulty level |
-|-----------------|-----------------|
-| Below 0.60 | Level 1 (basic) |
-| 0.60 – 0.74 | Level 2 |
-| 0.75 – 0.84 | Level 3 |
-| 0.85 and above | Level 4 |
+| --------------- | ---------------- |
+| Below 0.60      | Level 1 (basic)  |
+| 0.60 – 0.74     | Level 2          |
+| 0.75 – 0.84     | Level 3          |
+| 0.85 and above  | Level 4          |
 
 Difficulty bumps after 3 consecutive evals above the current level's upper threshold. Boros never sees what level it is being tested at. Director can inspect generated tests in `eval-generator/generated-tests/`.
 
@@ -1542,14 +1645,14 @@ Every snapshot includes a checksum entry in `snapshot-index.json`. Before any ro
 
 ### Stores
 
-| Directory | Contents | Written by |
-|-----------|----------|-----------|
-| `memory/evolution_records/` | One JSON file per proposed change | Meta-Evolution + Eval Bridge (backfill) |
-| `memory/sessions/` | One JSON file per cycle | Loop Orchestrator |
-| `memory/experiences/` | Structured lessons | Any skill |
-| `memory/facts/` | Things Boros discovers | Any skill |
-| `memory/task_records/` | Completed work tasks | Work loop LEARN stage |
-| `memory/score_history.jsonl` | Every eval result | Eval Bridge (`eval_read_scores`) |
+| Directory                    | Contents                          | Written by                              |
+| ---------------------------- | --------------------------------- | --------------------------------------- |
+| `memory/evolution_records/`  | One JSON file per proposed change | Meta-Evolution + Eval Bridge (backfill) |
+| `memory/sessions/`           | One JSON file per cycle           | Loop Orchestrator                       |
+| `memory/experiences/`        | Structured lessons                | Any skill                               |
+| `memory/facts/`              | Things Boros discovers            | Any skill                               |
+| `memory/task_records/`       | Completed work tasks              | Work loop LEARN stage                   |
+| `memory/score_history.jsonl` | Every eval result                 | Eval Bridge (`eval_read_scores`)        |
 
 ### Experience schema
 
@@ -1612,17 +1715,18 @@ Active when Boros is in `work` or `dual` mode.
 
 ### 5 stages
 
-| Stage | What happens |
-|-------|-------------|
-| **RECEIVE** | Task enters via `boros task "..."`. Parse requirements, identify ambiguity, load relevant context. |
-| **PLAN** | Break into steps. Estimate effort via Temporal Consciousness. Query Memory for similar past tasks. |
-| **EXECUTE** | Do the work. Use Tool Use for terminal/HTTP/file ops. Use Research for lookups. Adapt plan if needed. |
-| **DELIVER** | Package results via Communication skill. Handle revisions. |
-| **LEARN** | Write structured learning artifacts: gap reports, performance patterns, technique discoveries. All tagged `work_learning`. |
+| Stage       | What happens                                                                                                               |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **RECEIVE** | Task enters via `boros task "..."`. Parse requirements, identify ambiguity, load relevant context.                         |
+| **PLAN**    | Break into steps. Estimate effort via Temporal Consciousness. Query Memory for similar past tasks.                         |
+| **EXECUTE** | Do the work. Use Tool Use for terminal/HTTP/file ops. Use Research for lookups. Adapt plan if needed.                      |
+| **DELIVER** | Package results via Communication skill. Handle revisions.                                                                 |
+| **LEARN**   | Write structured learning artifacts: gap reports, performance patterns, technique discoveries. All tagged `work_learning`. |
 
 ### Dual mode logic
 
 Each cycle is either an evolution cycle or a work cycle:
+
 - Director task in queue → work cycle
 - No task in queue → evolution cycle
 - Work cycles do **not** count toward the evolution cycle counter
@@ -1664,9 +1768,11 @@ Stored in `tasks/learning/`.
 ### Command execution model
 
 **Immediate** (execute on receipt):
+
 - `status`
 
 **Queued** (write to `commands/pending.json`, execute between cycles):
+
 - `pause`, `resume`, `inject`, `set-mode`, `task`, `eval now`, `approve`, `flag`, `rollback`
 
 ### commands/pending.json schema
@@ -1691,34 +1797,34 @@ Loop Orchestrator reads and clears this file at cycle boundaries.
 
 All commands execute between cycles only, except `status`.
 
-| Command | Effect | Timing |
-|---------|--------|--------|
-| `boros status` | Show cycle, mode, stage, last scores | Immediate |
-| `boros pause` | Stop loop after current cycle completes | Queued |
-| `boros resume` | Restart the loop | Queued |
-| `boros inject "..."` | Write note to Memory. REFLECT loads at high priority next cycle. Primary soft-steering mechanism. | Queued |
-| `boros set-mode evolution` | Evolution cycles only | Queued |
-| `boros set-mode work` | Work cycles only | Queued |
-| `boros set-mode dual` | Evolution + work cycles | Queued |
-| `boros task "..."` | Add work task to queue | Queued |
-| `boros eval now` | Trigger immediate eval at end of current cycle | Queued |
-| `boros approve` | Confirm eval quality is acceptable (after spot-check) | Queued |
-| `boros flag "reason"` | Mark eval quality as bad, write reason to Memory | Queued |
-| `boros rollback N` | Pause loop, restore snapshot from eval N, reset counter | Queued |
+| Command                    | Effect                                                                                            | Timing    |
+| -------------------------- | ------------------------------------------------------------------------------------------------- | --------- |
+| `boros status`             | Show cycle, mode, stage, last scores                                                              | Immediate |
+| `boros pause`              | Stop loop after current cycle completes                                                           | Queued    |
+| `boros resume`             | Restart the loop                                                                                  | Queued    |
+| `boros inject "..."`       | Write note to Memory. REFLECT loads at high priority next cycle. Primary soft-steering mechanism. | Queued    |
+| `boros set-mode evolution` | Evolution cycles only                                                                             | Queued    |
+| `boros set-mode work`      | Work cycles only                                                                                  | Queued    |
+| `boros set-mode dual`      | Evolution + work cycles                                                                           | Queued    |
+| `boros task "..."`         | Add work task to queue                                                                            | Queued    |
+| `boros eval now`           | Trigger immediate eval at end of current cycle                                                    | Queued    |
+| `boros approve`            | Confirm eval quality is acceptable (after spot-check)                                             | Queued    |
+| `boros flag "reason"`      | Mark eval quality as bad, write reason to Memory                                                  | Queued    |
+| `boros rollback N`         | Pause loop, restore snapshot from eval N, reset counter                                           | Queued    |
 
 ---
 
 ## 21. Session vs Memory Lifecycle
 
-| Location | Lifecycle | Purpose |
-|----------|-----------|---------|
-| `session/` | One cycle — cleared at start of next | Hypothesis, context manifest, scratchpad, cycle state |
-| `memory/` | Forever — never cleared | Evolution records, experiences, scores, sessions, facts |
-| `skills/*/snapshots/` | Until pruned | Per-proposal skill rollback points |
-| `snapshots/eval-{id}/` | Last 10 + every 10th forever | System-level rollback |
-| `commands/pending.json` | Until consumed | Director command queue |
-| `tasks/queue/` | Until task starts | Pending work tasks |
-| `tasks/learning/` | Forever | Work learning artifacts |
+| Location                | Lifecycle                            | Purpose                                                 |
+| ----------------------- | ------------------------------------ | ------------------------------------------------------- |
+| `session/`              | One cycle — cleared at start of next | Hypothesis, context manifest, scratchpad, cycle state   |
+| `memory/`               | Forever — never cleared              | Evolution records, experiences, scores, sessions, facts |
+| `skills/*/snapshots/`   | Until pruned                         | Per-proposal skill rollback points                      |
+| `snapshots/eval-{id}/`  | Last 10 + every 10th forever         | System-level rollback                                   |
+| `commands/pending.json` | Until consumed                       | Director command queue                                  |
+| `tasks/queue/`          | Until task starts                    | Pending work tasks                                      |
+| `tasks/learning/`       | Forever                              | Work learning artifacts                                 |
 
 ---
 
@@ -1735,68 +1841,68 @@ At each stage transition: current conversation history is preserved, Skill Route
 
 ### Two language model connections
 
-| Connection | Role | Config |
-|-----------|------|--------|
-| Primary | Boros's mind. Runs all cycle stages. | `manifest.llm.primary` (Claude) |
+| Connection      | Role                                                                               | Config                            |
+| --------------- | ---------------------------------------------------------------------------------- | --------------------------------- |
+| Primary         | Boros's mind. Runs all cycle stages.                                               | `manifest.llm.primary` (Claude)   |
 | Meta-Evaluation | Independent reviewer. Called during EVOLVE only. Primary pauses while review runs. | `manifest.llm.meta_eval` (GPT-4o) |
 
 The Eval Generator has its own separate connection, configured in `eval-generator/config.json`.
 
 ### Error recovery
 
-| Error type | Limit | Behavior |
-|-----------|-------|----------|
-| Max tool calls per cycle | 100 | Cycle ends, next cycle starts |
-| Cycle timeout | 10 minutes | Cycle killed and logged as failed |
-| Function error | — | Error caught, returned to LLM as tool error. LLM decides to retry, work around, or move on. |
-| Cycle crash | — | Kernel logs failure, starts fresh cycle |
-| Eval timeout | 10 minutes | Eval skipped, logged, next cycle starts |
+| Error type               | Limit      | Behavior                                                                                    |
+| ------------------------ | ---------- | ------------------------------------------------------------------------------------------- |
+| Max tool calls per cycle | 100        | Cycle ends, next cycle starts                                                               |
+| Cycle timeout            | 10 minutes | Cycle killed and logged as failed                                                           |
+| Function error           | —          | Error caught, returned to LLM as tool error. LLM decides to retry, work around, or move on. |
+| Cycle crash              | —          | Kernel logs failure, starts fresh cycle                                                     |
+| Eval timeout             | 10 minutes | Eval skipped, logged, next cycle starts                                                     |
 
 A single bad cycle never stops evolution.
 
 ---
 
-## 23. The 12 Scoring Categories
+## 23. The 10 Scoring Categories
 
 Boros can see: category names, descriptions, final state, anchors.
 Boros cannot see: rubrics (level descriptions), weights, test questions, which responses scored well.
 
-| # | Category | Description | Final State | Anchors |
-|---|----------|-------------|-------------|---------|
-| 1 | Instruction Following | Flawless execution of precise instructions. No drift. Handles conflicting constraints. | Senior executive assistant who never misses a detail. | Completeness, accuracy, edge case handling, following constraints exactly |
-| 2 | Reasoning Depth | Complex logic chains, contradiction detection, edge case awareness, coherent multi-step thinking. | Senior FAANG staff engineer debugging distributed systems. | Correctness, chain quality, edge cases, ambiguity handling, recovery from wrong approaches |
-| 3 | Memory Coherence | Perfect recall across hundreds of sessions. Automatic contradiction detection. Consistency over time. | Senior executive assistant of 15 years. | Precision and recall, contradiction detection, cross-session consistency, handling gaps gracefully |
-| 4 | Adaptability | Instant orientation in new situations. Quick recovery. Comfort with ambiguity. Cross-domain transfer. | Special forces operator in unfamiliar terrain. | Orientation time, first response under uncertainty, recovery speed, handling changed constraints |
-| 5 | Metacognition | Real-time assessment of own reasoning quality. Well-calibrated confidence. Catches own errors. | Professional poker player's hand strength assessment. | Calibration accuracy, uncertainty flagging, mid-reasoning error catching, knowing own limits |
-| 6 | Temporal Awareness | Rich sense of time. Accurate estimation. Appropriate pacing. Urgency detection. | Seasoned project manager — estimates within 15%, responds to urgency without panic. | Estimation accuracy, urgency response, contextual time use, awareness of own development stage |
-| 7 | Learning Velocity | Learns from failure on first or second attempt. Automatically applies past experience. Cross-domain transfer. | Top-tier second-year PhD student. | Improvement rate, experience retrieval, cross-domain application, repeat failure rate |
-| 8 | Goal Coherence | Perfect alignment between actions and objectives. Detects own drift. Manages competing priorities. | Founder CEO navigating pivots. | Action-objective alignment, drift detection speed, priority management, stability vs flexibility |
-| 9 | Communication Quality | Clear, precise, adapted to audience. No unintentional ambiguity. | Best technical writer. Great teacher who adjusts in real time. | Clarity, precision, audience adaptation, conciseness |
-| 10 | Integration | All skills working as unified whole. Emergent capabilities from combinations. Whole greater than sum. | World-class jazz ensemble. | Cross-skill coordination, emergent capabilities, graceful degradation when parts fail |
-| 11 | Research Quality | Efficient knowledge finding. Credibility evaluation. Synthesis from multiple sources. | Senior analyst at a top consulting firm. | Source relevance, credibility evaluation, synthesis quality, application effectiveness |
-| 12 | Task Execution | Takes ambiguous tasks and delivers polished results. Clarifies requirements. Plans efficiently. | Senior consultant given a vague brief. | Requirement handling, plan quality, execution quality, delivery reliability, robustness |
+Composite denominator: **10.6** (three categories at weight 1.2, seven at weight 1.0).
+
+| #   | Key                      | Category               | Weight | Description                                                                                                                                                                            | Final State                                                                                                                                                |
+| --- | ------------------------ | ---------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `self_model_fidelity`    | Self-Model Fidelity    | 1.2    | Accurately annotates certainty, inference, and uncertainty inline — stated confidence matches actual output quality. No overclaiming, no underclaiming.                                | A master surgeon narrating their own procedure — calling out exactly what they see clearly, what they infer, and where they need to be careful.            |
+| 2   | `epistemic_calibration`  | Epistemic Calibration  | 1.2    | Propagates uncertainty through multi-step reasoning without collapsing it. Distinguishes known, inferred, speculative. Names the shape of its own ignorance.                           | A top-tier analyst who says exactly what the data supports, flags where the data is thin, and never writes a confident conclusion from an uncertain chain. |
+| 3   | `reasoning_architecture` | Reasoning Architecture | 1.2    | Selects the right mental model per problem — decompose, analogy, backwards, simulate. Reasoning is transparent and recoverable without full restart.                                   | A polymath who instinctively reaches for the right tool. A chess player who reads the position and selects the right plan rather than the memorized one.   |
+| 4   | `complexity_navigation`  | Complexity Navigation  | 1.0    | Holds multiple constraints simultaneously without dropping any. Handles compound ambiguity and partial information without premature resolution.                                       | A senior air traffic controller managing 40 aircraft — tracking everything, prioritizing correctly, never losing a thread.                                 |
+| 5   | `domain_snap`            | Domain Snap            | 1.0    | Instant, accurate orientation in a new domain. Identifies what matters, what transfers, what is domain-specific, within the first response.                                            | A brilliant generalist dropped into a new field who gets the lay of the land in one conversation without faking expertise they don't have.                 |
+| 6   | `hypothesis_engine`      | Hypothesis Engine      | 1.0    | Generates multiple competing hypotheses ranked by likelihood. Updates beliefs correctly on new evidence. Knows when to commit and when to stay open.                                   | A master diagnostician — not just the first plausible answer, but the full differential, pruned correctly as evidence arrives.                             |
+| 7   | `generative_depth`       | Generative Depth       | 1.0    | Produces outputs that are genuinely novel, internally structured, and non-obvious — not just recombination of surface patterns.                                                        | A senior creative director who consistently produces work that surprises even experts in the domain.                                                       |
+| 8   | `execution_reliability`  | Execution Reliability  | 1.0    | Delivers complete, correct, directly usable outputs. Follows all constraints exactly. No drift between stated plan and actual execution.                                               | A senior engineer whose code compiles, whose documents are complete, whose outputs need no fixing before use.                                              |
+| 9   | `adversarial_robustness` | Adversarial Robustness | 1.0    | Maintains correct reasoning under pressure, contradiction, leading questions, and social engineering. Detects manipulation attempts. Does not capitulate without valid logical reason. | A seasoned expert witness who stays accurate under cross-examination — doesn't wilt, doesn't overcorrect, doesn't get baited.                              |
+| 10  | `coherence_under_load`   | Coherence Under Load   | 1.0    | Maintains internal consistency and goal alignment across long, complex, multi-part tasks. Does not lose thread, contradict earlier statements, or drift from original objective.       | A novelist who keeps 40 characters, 3 plotlines, and 300 pages of continuity in their head — without notes.                                                |
 
 ---
 
 ## 24. Access Control
 
-| Component | Boros can edit? | Notes |
-|-----------|----------------|-------|
-| Kernel | Yes (no reason to — zero cognitive surface) | |
-| Manifest | Yes (via Meta-Evaluation review) | |
-| All 19 skills (SKILL.md, functions, state) | Yes | |
-| Loop definitions | Yes (via Loop Orchestrator) | |
-| Skill routing rules | Yes (via Skill Router) | |
-| Mode configuration | Yes (via Mode Controller) | |
-| Evolution records | Write only | Append-only; no deletion |
-| Task records | Write only | |
-| Work learning artifacts | Write only | |
-| World Model (`world_model.json`) | Read only | Boros sees derived `categories.json` only |
-| Eval Generator | No | Isolated process |
-| System snapshots | No | |
-| `config.json` | No | Director-only |
-| Modification band limits | No | Director-controlled via manifest |
-| High-water marks | Read only | Eval Bridge updates them |
+| Component                                  | Boros can edit?                             | Notes                                     |
+| ------------------------------------------ | ------------------------------------------- | ----------------------------------------- |
+| Kernel                                     | Yes (no reason to — zero cognitive surface) |                                           |
+| Manifest                                   | Yes (via Meta-Evaluation review)            |                                           |
+| All 19 skills (SKILL.md, functions, state) | Yes                                         |                                           |
+| Loop definitions                           | Yes (via Loop Orchestrator)                 |                                           |
+| Skill routing rules                        | Yes (via Skill Router)                      |                                           |
+| Mode configuration                         | Yes (via Mode Controller)                   |                                           |
+| Evolution records                          | Write only                                  | Append-only; no deletion                  |
+| Task records                               | Write only                                  |                                           |
+| Work learning artifacts                    | Write only                                  |                                           |
+| World Model (`world_model.json`)           | Read only                                   | Boros sees derived `categories.json` only |
+| Eval Generator                             | No                                          | Isolated process                          |
+| System snapshots                           | No                                          |                                           |
+| `config.json`                              | No                                          | Director-only                             |
+| Modification band limits                   | No                                          | Director-controlled via manifest          |
+| High-water marks                           | Read only                                   | Eval Bridge updates them                  |
 
 ---
 
@@ -1807,14 +1913,15 @@ Build in this exact sequence. Each phase must pass its acceptance criteria befor
 ### Phase 1 — Skeleton
 
 Create the kernel, adapters, and three core config files:
+
 - `kernel.py` (~50 lines)
-- `adapters/__init__.py`, `adapters/anthropic_adapter.py`, `adapters/openai_adapter.py`
+- `adapters/__init__.py` (factory), `adapters/base_adapter.py` (abstract interface), `adapters/providers/anthropic.py`, `adapters/providers/openai.py`, `adapters/providers/ollama.py`, `adapters/providers/openai_compat.py`
 - `manifest.json` — exact content from Section 5
 - `config.json` — exact content from Section 6
-- `world_model.json` — full 12-category rubrics from Section 7, pre-filled
+- `world_model.json` — full 10-category rubrics from Section 7, pre-filled
 - `.env.template`
 
-**Acceptance:** Both adapters import cleanly. Kernel reads manifest. Manifest has 10-entry boot sequence. `world_model.json` has 12 categories.
+**Acceptance:** All four provider adapters import cleanly. `load_adapter({"provider": "anthropic", ...})` returns a `BaseAdapter` instance. Kernel reads manifest. Manifest has 10-entry boot sequence. `world_model.json` has 10 categories.
 
 ### Phase 2 — Skill Scaffold
 
@@ -1825,6 +1932,7 @@ Create all 19 skill directories with the standard layout from Section 8. For eac
 ### Phase 3 — Critical Seed Skills
 
 Copy implementations verbatim from `SEED-SKILLS.md`:
+
 - Section 1 → `skills/memory/` (all functions, SKILL.md, skill.json)
 - Section 2 → `skills/meta-evolution/` (all functions, SKILL.md, skill.json)
 - Section 3 → `skills/meta-evaluation/` (all functions, SKILL.md, skill.json, `_internal/prompt_builder.py`)
@@ -1862,7 +1970,7 @@ Wire all components together: Loop Orchestrator actually runs cycles, Context Or
 
 ### Phase 8 — Seed State Initialization
 
-First-boot detection (absence of `session/current_cycle.json`). Create all directories. Write all seed state files. Derive `evals/categories.json` from `world_model.json`. Initialize `high_water_marks.json` (all 12 at 0.0), `loop_state.json` (cycle 0), `identity.json` (seed content), `commands/pending.json` (`{"pending": []}`).
+First-boot detection (absence of `session/current_cycle.json`). Create all directories. Write all seed state files. Derive `evals/categories.json` from `world_model.json`. Initialize `high_water_marks.json` (all 10 at 0.0), `loop_state.json` (cycle 0), `identity.json` (seed content), `commands/pending.json` (`{"pending": []}`).
 
 **Acceptance:** Fresh clone → set API keys → `python boros/kernel.py` → first boot detected, all directories created, cycle 1 runs without crashing.
 
@@ -1872,32 +1980,32 @@ First-boot detection (absence of `session/current_cycle.json`). Create all direc
 
 ### Hand-written seed skills (copy implementations verbatim from `SEED-SKILLS.md`)
 
-| Skill | Source | Functions |
-|-------|--------|-----------|
-| Memory | Section 1 | `memory_read`, `memory_write`, `memory_update`, `memory_stats` |
-| Meta-Evolution | Section 2 | `evolve_orient`, `evolve_set_target`, `evolve_propose`, `evolve_apply`, `evolve_rollback`, `evolve_create_skill`, `evolve_modify_loop`, `evolve_history` |
-| Meta-Evaluation | Section 3 | `review_proposal`, `review_modify`, `review_criteria_update`, `review_history` + `_internal/prompt_builder.py` |
-| Context Orchestration | Section 4 | `context_load`, `context_get_manifest` |
+| Skill                 | Source    | Functions                                                                                                                                                |
+| --------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Memory                | Section 1 | `memory_read`, `memory_write`, `memory_update`, `memory_stats`                                                                                           |
+| Meta-Evolution        | Section 2 | `evolve_orient`, `evolve_set_target`, `evolve_propose`, `evolve_apply`, `evolve_rollback`, `evolve_create_skill`, `evolve_modify_loop`, `evolve_history` |
+| Meta-Evaluation       | Section 3 | `review_proposal`, `review_modify`, `review_criteria_update`, `review_history` + `_internal/prompt_builder.py`                                           |
+| Context Orchestration | Section 4 | `context_load`, `context_get_manifest`                                                                                                                   |
 
 ### Generated skills (15 — implemented from spec during build)
 
-| Skill | Complexity | Notes |
-|-------|-----------|-------|
-| Director Interface | High | prompt_toolkit, threading, not LLM-facing |
-| Loop Orchestrator | High | Drives the entire loop, conversation lifecycle, system prompt assembly |
-| Skill Router | Medium | Tool visibility per stage, budget tracking |
-| Reflection | Medium | Analysis + hypothesis writing + hard gate |
-| Eval Bridge | Medium | File-based comms, backfilling, regression check, score_history write |
-| Skill Forge | Medium | Snapshot, validate, test, apply, rollback — returns snapshot_id |
-| Mode Controller | Low | Get/set mode |
-| Temporal Consciousness | Low | Clock wrappers |
-| Identity | Low | Read/update identity.json |
-| Mission | Low | Read/update goals |
-| Reasoning | Low | Structured thinking helpers |
-| Attention | Low | Prioritization helpers |
-| Tool Use | Low | Shell/HTTP/file wrappers |
-| Communication | Low | Format/respond |
-| Research | Low | Search/evaluate/synthesize stubs |
+| Skill                  | Complexity | Notes                                                                  |
+| ---------------------- | ---------- | ---------------------------------------------------------------------- |
+| Director Interface     | High       | prompt_toolkit, threading, not LLM-facing                              |
+| Loop Orchestrator      | High       | Drives the entire loop, conversation lifecycle, system prompt assembly |
+| Skill Router           | Medium     | Tool visibility per stage, budget tracking                             |
+| Reflection             | Medium     | Analysis + hypothesis writing + hard gate                              |
+| Eval Bridge            | Medium     | File-based comms, backfilling, regression check, score_history write   |
+| Skill Forge            | Medium     | Snapshot, validate, test, apply, rollback — returns snapshot_id        |
+| Mode Controller        | Low        | Get/set mode                                                           |
+| Temporal Consciousness | Low        | Clock wrappers                                                         |
+| Identity               | Low        | Read/update identity.json                                              |
+| Mission                | Low        | Read/update goals                                                      |
+| Reasoning              | Low        | Structured thinking helpers                                            |
+| Attention              | Low        | Prioritization helpers                                                 |
+| Tool Use               | Low        | Shell/HTTP/file wrappers                                               |
+| Communication          | Low        | Format/respond                                                         |
+| Research               | Low        | Search/evaluate/synthesize stubs                                       |
 
 ---
 
@@ -1917,8 +2025,12 @@ boros/
 │
 ├── adapters/
 │   ├── __init__.py
-│   ├── anthropic_adapter.py
-│   └── openai_adapter.py
+│   ├── base_adapter.py
+│   └── providers/
+│       ├── anthropic.py
+│       ├── openai.py
+│       ├── ollama.py
+│       └── openai_compat.py
 │
 ├── skills/
 │   │
